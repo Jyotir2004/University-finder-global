@@ -65,7 +65,12 @@ export function AppProvider({ children }) {
         localStorage.removeItem(CHAT_KEY)
         return initSession(null)
       }
-      setChatError('Unable to reach the backend server. Ensure FastAPI is running on port 8000.')
+      const apiUrl = import.meta.env.VITE_API_URL
+      setChatError(
+        apiUrl
+          ? `Unable to reach backend at ${apiUrl}. Wait ~30s if Render is waking up, and verify CORS_ORIGINS on Render includes this Vercel URL.`
+          : 'Unable to reach the backend server. Set VITE_API_URL on Vercel (or start FastAPI locally on port 8000).'
+      )
       return null
     }
   }, [])

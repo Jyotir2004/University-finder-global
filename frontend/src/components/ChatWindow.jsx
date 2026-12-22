@@ -81,25 +81,25 @@ export default function ChatWindow({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => setVoiceEnabled((v) => !v)}
             title={voiceEnabled ? 'Auto-play voice responses ON' : 'Auto-play voice responses OFF'}
-            className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition ${
+            className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 text-[11px] font-semibold transition ${
               voiceEnabled
                 ? 'border-brand-200 bg-brand-50 text-brand-700'
                 : 'border-slate-200 bg-white text-slate-500'
             }`}
           >
-            {voiceEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            {voiceEnabled ? <Volume2 className="h-3.5 w-3.5 shrink-0" /> : <VolumeX className="h-3.5 w-3.5 shrink-0" />}
             <span className="hidden sm:inline">{voiceEnabled ? 'Voice On' : 'Muted'}</span>
           </button>
           <button
             type="button"
             onClick={resetChat}
             title="Clear conversation and start fresh"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:border-red-200 hover:bg-red-50 hover:text-red-600"
           >
             <RotateCcw className="h-3.5 w-3.5" />
           </button>

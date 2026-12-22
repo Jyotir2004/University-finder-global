@@ -65,7 +65,12 @@ export default function Home() {
       })
       .catch(() => {
         if (!mounted) return
-        setWarning('Could not reach the backend server. Start FastAPI on port 8000 to load live universities.')
+        const apiUrl = import.meta.env.VITE_API_URL
+        setWarning(
+          apiUrl
+            ? `Could not reach backend at ${apiUrl}. If using Render free tier, wait ~30s for it to wake up and check CORS_ORIGINS includes this site.`
+            : 'Could not reach the backend server. Set VITE_API_URL on Vercel (or start FastAPI locally on port 8000).'
+        )
       })
       .finally(() => mounted && setLoading(false))
     return () => {
