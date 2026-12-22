@@ -1,0 +1,906 @@
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+from sqlalchemy.orm import Session
+
+from app.models.models import Course, Recommendation, Scholarship, Student, University
+from app.services.llm_service import llm_service
+from app.services.maps_service import maps_service
+from app.services.university_service import normalize_country, university_service
+from app.workflows.prompts import (
+    APPLICATION_PLANNER_PROMPT,
+    BUDGET_ANALYSIS_PROMPT,
+    CONVERSATION_EXTRACTOR_PROMPT,
+    COURSE_MATCHING_PROMPT,
+    ELIGIBILITY_PROMPT,
+    RECOMMENDATION_PROMPT,
+    SCHOLARSHIP_PROMPT,
+)
+from app.workflows.state import (
+    CORE_DISCOVERY_FIELDS,
+    FIELD_LABELS,
+    PRIORITY_FIELDS,
+    PROFILE_FIELDS,
+    UniversityState,
+    apply_profile_updates,
+    compute_missing_fields,
+    compute_missing_required_fields,
+    has_sufficient_discovery_info,
+    student_to_dict,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _uni_brief(u: University) -> Dict[str, Any]:
+    return {
+        "id": u.id,
+        "name": u.name,
+        "country": u.country,
+        "city": u.city or u.state_province,
+        "website": u.website,
+        "image_url": u.image_url,
+        "description": u.description,
+        "latitude": u.latitude,
+        "longitude": u.longitude,
+        "address": u.address,
+        "google_maps_url": u.google_maps_url,
+        "academic_domains": u.academic_domains or [],
+        "data_source": u.data_source,
+    }
+
+
+def _add_agent(state: UniversityState, name: str) -> List[str]:
+    agents = list(state.get("agents_used") or [])
+    if name not in agents:
+        agents.append(name)
+    return agents
+
+
+def _next_question_fallback(missing: List[str]) -> str:
+    field_to_q = dict(PROFILE_FIELDS)
+    for f in PRIORITY_FIELDS:
+        if f in missing:
+            return field_to_q[f]
+    if missing:
+        return field_to_q.get(missing[0], "Would you like me to search universities matching your profile?")
+    return "I have everything I need! Would you like me to refine your matches or create an application plan?"
+
+
+def _fallback_extract(message: str, missing: List[str]) -> Dict[str, Any]:
+    """Minimal safe extraction when Groq is unavailable."""
+    msg = message.strip()
+    low = msg.lower()
+    updates: Dict[str, Any] = {}
+    skipped: List[str] = []
+
+    if low in ("skip", "pass", "next", "prefer not to say", "don't know", "not sure") and missing:
+        skipped.append(missing[0])
+    elif missing:
+        first = missing[0]
+        if first == "full_name" and len(msg.split()) <= 4:
+            updates["full_name"] = msg.replace("my name is", "").replace("i am", "").strip().title()
+        elif first == "preferred_countries":
+            updates["preferred_countries"] = [c.strip().title() for c in msg.split(",") if c.strip()]
+        elif first in ("current_country", "qualification", "cgpa", "desired_degree", "academic_domain", "intake"):
+            updates[first] = msg
+
+    intent = "collect_profile"
+    if any(k in low for k in ["scholarship", "funding", "grant"]):
+        intent = "scholarships"
+    elif any(k in low for k in ["map", "location", "where is", "address", "nearby"]):
+        intent = "locations"
+    elif any(k in low for k in ["budget", "tuition", "cost", "fee", "expense", "afford"]):
+        intent = "budget"
+    elif any(k in low for k in ["roadmap", "apply", "application", "deadline", "document", "sop"]):
+        intent = "application_plan"
+    elif any(k in low for k in ["recommend", "find universit", "search universit", "show universit", "best universit"]):
+        intent = "discover_universities"
+
+    return {
+        "extracted_profile": updates,
+        "skipped_fields": skipped,
+        "intent": intent,
+        "assistant_reply": "",
+    }
+
+
+def _format_profile_overview(profile: Dict[str, Any]) -> str:
+    skipped = set(profile.get("skipped_fields") or [])
+    lines: List[str] = []
+    for field in CORE_DISCOVERY_FIELDS:
+        label = FIELD_LABELS.get(field, field)
+        val = profile.get(field)
+        if isinstance(val, list):
+            display = ", ".join(val) if val else None
+        elif field == "budget" and val is not None:
+            display = f"${float(val):,.0f} USD / year"
+        else:
+            display = str(val).strip() if val is not None and str(val).strip() else None
+        if not display and field in skipped:
+            display = "Skipped"
+        if display:
+            lines.append(f"- **{label}:** {display}")
+    return "\n".join(lines)
+
+
+def _format_final_overview(
+    profile: Dict[str, Any],
+    saved_recs: List[Dict[str, Any]],
+    counselor_summary: str = "",
+) -> str:
+    name = profile.get("full_name") or "Student"
+    sections: List[str] = [
+        f"### Final University Overview for {name}",
+        "",
+        "Thank you for completing all profile parameters! Here is your structured, personalized shortlist generated by our 9 specialized AI agents.",
+        "",
+        "### Your Profile Summary",
+        _format_profile_overview(profile),
+    ]
+
+    if counselor_summary:
+        sections.extend(["", "### Counselor Insight", counselor_summary])
+
+    sections.extend(["", f"### Recommended Universities ({len(saved_recs)})"])
+
+    for idx, rec in enumerate(saved_recs, start=1):
+        uni = rec.get("university") or {}
+        u_name = uni.get("name") or "University"
+        country = uni.get("country") or ""
+        score = round(float(rec.get("match_score") or 0))
+        tier = (rec.get("tier") or "match").upper()
+        elig = rec.get("eligibility_status") or "Additional information required"
+
+        block = [
+            "",
+            f"#### {idx}. {u_name} ({country}) — **{score}% Match · {tier}**",
+        ]
+        courses = rec.get("matched_courses") or []
+        if courses:
+            c_names = ", ".join(c.get("course_name", "") for c in courses[:2] if c.get("course_name"))
+            if c_names:
+                block.append(f"- **Matching Program(s):** {c_names}")
+        block.append(f"- **Eligibility:** {elig}")
+
+        tuition = rec.get("estimated_annual_tuition")
+        living = rec.get("estimated_living_cost")
+        total = rec.get("estimated_total_cost")
+        fit = rec.get("budget_fit")
+        if tuition or living or total:
+            parts = []
+            if tuition:
+                parts.append(f"Tuition: {tuition}")
+            if living:
+                parts.append(f"Living: {living}")
+            if total:
+                parts.append(f"Total: {total}/yr")
+            if fit:
+                parts.append(f"({fit})")
+            block.append(f"- **Estimated Cost (Estimate):** {' · '.join(parts)}")
+
+        scholarships = rec.get("scholarship_highlights") or []
+        if scholarships:
+            s_names = ", ".join(s.get("name", "") for s in scholarships[:2] if s.get("name"))
+            if s_names:
+                block.append(f"- **Scholarships to Explore:** {s_names}")
+
+        strengths = rec.get("strengths") or []
+        if strengths:
+            block.append(f"- **Strengths:** {'; '.join(strengths[:3])}")
+
+        limitations = rec.get("limitations") or []
+        if limitations:
+            block.append(f"- **Watch-outs:** {'; '.join(limitations[:2])}")
+
+        if rec.get("recommendation_reason"):
+            block.append(f"- **Why it fits:** {rec['recommendation_reason']}")
+
+        if uni.get("website"):
+            block.append(f"- **Official Website:** {uni['website']}")
+
+        sections.extend(block)
+
+    sections.extend([
+        "",
+        "### Next Steps",
+        "- Open the **Matches** tab for full cards, **Map** to inspect campuses, **Compare** for side-by-side analysis, and **Tracker** for your application checklist.",
+        "- Ask me to *refine by budget*, *show scholarships*, *map locations*, or *build an application roadmap* anytime.",
+        "",
+        "*Disclaimer: Eligibility statuses are guidance based on published norms and do not guarantee admission. Tuition, living costs, and scholarships are estimates — always verify exact figures and deadlines on official university websites.*",
+    ])
+
+    return "\n".join(sections)
+
+
+def _format_next_question(missing_required: List[str], ack: str = "") -> str:
+    field_to_q = dict(PROFILE_FIELDS)
+    total = len(CORE_DISCOVERY_FIELDS)
+    completed = total - len(missing_required)
+    next_field = missing_required[0]
+    next_q = field_to_q.get(next_field, "Could you share more details?")
+    step_num = min(total, completed + 1)
+
+    parts: List[str] = []
+    if ack:
+        parts.append(ack.strip())
+    parts.append(f"**Question {step_num} of {total}:** {next_q}")
+    parts.append("*(You can also type **skip** if you prefer not to answer this right now.)*")
+    return "\n\n".join(parts)
+
+
+def make_nodes(db: Session):
+    """Build LangGraph node callables bound to the active SQLAlchemy session."""
+
+    async def conversation_agent(state: UniversityState) -> Dict[str, Any]:
+        profile = dict(state.get("profile") or {})
+        history = state.get("history") or []
+        user_message = state.get("user_message") or ""
+        missing_before = compute_missing_required_fields(profile)
+
+        history_text = "\n".join(
+            f"{m.get('role', 'user').upper()} ({m.get('input_mode', 'text')}): {m.get('message', '')}"
+            for m in history[-10:]
+        )
+
+        prompt_input = (
+            f"Current student profile (JSON):\n{json.dumps(profile, indent=2)}\n\n"
+            f"Required parameters still missing (in strict order): {missing_before}\n"
+            f"Previously asked parameter: {missing_before[0] if missing_before else 'None (all collected)'}\n\n"
+            f"Recent conversation:\n{history_text}\n\n"
+            f"Latest student message ({state.get('input_mode', 'text')}): {user_message}"
+        )
+
+        result = await llm_service.acomplete_json(
+            CONVERSATION_EXTRACTOR_PROMPT,
+            prompt_input,
+            temperature=0.2,
+        )
+
+        warning = state.get("warning")
+        if not result:
+            result = _fallback_extract(user_message, missing_before)
+            if not llm_service.is_configured:
+                warning = "GROQ_API_KEY is not configured; using basic fallback conversation logic."
+
+        extracted = result.get("extracted_profile") or {}
+        skipped_add = list(result.get("skipped_fields") or [])
+        intent = result.get("intent") or "collect_profile"
+
+        low_msg = user_message.strip().lower()
+        if low_msg in ("skip", "pass", "next", "n/a", "none") and missing_before:
+            if missing_before[0] not in skipped_add:
+                skipped_add.append(missing_before[0])
+
+        student = db.query(Student).filter(Student.id == state["student_id"]).first()
+        changed_fields: List[str] = []
+        if student:
+            changed_fields = apply_profile_updates(student, extracted, skipped_add)
+            db.commit()
+            db.refresh(student)
+            profile = student_to_dict(student)
+
+        missing_required = compute_missing_required_fields(profile)
+        missing_after = compute_missing_fields(profile)
+        sufficient = len(missing_required) == 0
+
+        existing_recs = (
+            db.query(Recommendation)
+            .filter(Recommendation.student_id == state["student_id"])
+            .count()
+        )
+        discovery_triggers = {
+            "desired_degree",
+            "academic_domain",
+            "preferred_countries",
+            "specialization",
+            "budget",
+            "cgpa",
+            "qualification",
+            "language_test",
+            "intake",
+        }
+
+        ack = (result.get("assistant_reply") or "").strip()
+        if state.get("force_discovery"):
+            intent = "discover_universities"
+            reply = ack or "Generating your personalized university overview now!"
+        elif not sufficient:
+            if intent in ("scholarships", "locations", "budget", "application_plan", "general_qa") and existing_recs > 0:
+                reply = ack or "Let me check that for you."
+            else:
+                intent = "collect_profile"
+                ack_clean = ack.split("?")[0].strip()
+                if ack_clean and not ack_clean.endswith((".", "!")):
+                    ack_clean += "."
+                if not ack_clean or len(ack_clean) > 160:
+                    if changed_fields:
+                        labels = ", ".join(FIELD_LABELS.get(f, f) for f in changed_fields[:3])
+                        ack_clean = f"Got it — saved your **{labels}**."
+                    elif skipped_add:
+                        ack_clean = f"No problem, skipped **{FIELD_LABELS.get(skipped_add[0], skipped_add[0])}**."
+                    else:
+                        ack_clean = "Thanks! Let's complete your profile so I can give you an accurate final university overview."
+                reply = _format_next_question(missing_required, ack_clean)
+        else:
+            if intent == "collect_profile":
+                if existing_recs == 0 or any(f in discovery_triggers for f in changed_fields):
+                    intent = "discover_universities"
+            reply = ack or "All parameters are filled! Running our 9 specialized agents to prepare your final university overview."
+
+        return {
+            "profile": profile,
+            "updated_fields": changed_fields,
+            "skipped_add": skipped_add,
+            "missing_fields": missing_after,
+            "intent": intent,
+            "sufficient_info": sufficient,
+            "assistant_reply": reply,
+            "agents_used": _add_agent(state, "Conversation Agent"),
+            "warning": warning,
+        }
+
+    async def university_discovery_agent(state: UniversityState) -> Dict[str, Any]:
+        profile = state.get("profile") or {}
+        countries = profile.get("preferred_countries") or []
+        domain = profile.get("academic_domain") or ""
+        spec = profile.get("specialization") or ""
+
+        clean_countries = [
+            normalize_country(c)
+            for c in countries
+            if c and not any(w in c.lower() for w in ["anywhere", "worldwide", "any", "global", "open"])
+        ]
+
+        found: List[University] = []
+        seen_ids = set()
+
+        if clean_countries:
+            tasks = [
+                university_service.search_universities(
+                    db=db,
+                    country=country,
+                    domain=domain or spec or None,
+                    limit=5,
+                    fetch_live=True,
+                )
+                for country in clean_countries[:3]
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, tuple):
+                    rows = res[0]
+                    for u in rows:
+                        if u.id not in seen_ids:
+                            found.append(u)
+                            seen_ids.add(u.id)
+
+        if len(found) < 4:
+            all_unis, _, warn = await university_service.ensure_global_seed(db, min_count=16)
+            if warn and not found:
+                return {
+                    "universities": [],
+                    "warning": warn,
+                    "agents_used": _add_agent(state, "University Discovery Agent"),
+                }
+            d_low = (domain or spec or "").lower()
+            ranked_seed = sorted(
+                all_unis,
+                key=lambda u: (
+                    0 if d_low and any(d_low in (d or "").lower() for d in (u.academic_domains or [])) else 1,
+                    0 if u.image_url else 1,
+                    u.id,
+                ),
+            )
+            for u in ranked_seed:
+                if u.id not in seen_ids:
+                    found.append(u)
+                    seen_ids.add(u.id)
+                if len(found) >= 8:
+                    break
+
+        selected = found[:6]
+        await university_service.enrich_university_media(db, selected, max_count=6)
+        briefs = [_uni_brief(u) for u in selected]
+
+        return {
+            "universities": briefs,
+            "agents_used": _add_agent(state, "University Discovery Agent"),
+        }
+
+    async def course_matching_agent(state: UniversityState) -> Dict[str, Any]:
+        unis = state.get("universities") or []
+        if not unis:
+            return {"agents_used": _add_agent(state, "Course Matching Agent")}
+
+        profile = state.get("profile") or {}
+        prompt = (
+            f"Student profile:\n{json.dumps({k: profile.get(k) for k in ['desired_degree', 'academic_domain', 'specialization', 'qualification', 'career_objectives']}, indent=2)}\n\n"
+            f"Universities:\n{json.dumps([{'university_id': u['id'], 'name': u['name'], 'country': u['country'], 'website': u['website']} for u in unis], indent=2)}"
+        )
+        res = await llm_service.acomplete_json(COURSE_MATCHING_PROMPT, prompt, temperature=0.2)
+        course_matches: Dict[int, List[Dict[str, Any]]] = {}
+
+        if res and isinstance(res.get("matches"), list):
+            now = datetime.now(timezone.utc)
+            for entry in res["matches"]:
+                uid = entry.get("university_id")
+                courses = entry.get("courses") or []
+                if not uid or not isinstance(courses, list):
+                    continue
+                course_matches[int(uid)] = courses
+                for c in courses[:2]:
+                    cname = (c.get("course_name") or "").strip()
+                    if not cname:
+                        continue
+                    exists = (
+                        db.query(Course)
+                        .filter(Course.university_id == int(uid), Course.course_name == cname)
+                        .first()
+                    )
+                    if not exists:
+                        uni = db.query(University).filter(University.id == int(uid)).first()
+                        db.add(
+                            Course(
+                                university_id=int(uid),
+                                course_name=cname,
+                                degree_level=c.get("degree_level") or profile.get("desired_degree"),
+                                specialization=c.get("specialization") or profile.get("specialization"),
+                                tuition_fee=c.get("estimated_annual_tuition_usd"),
+                                currency="USD",
+                                is_fee_estimated=1,
+                                duration=c.get("duration"),
+                                eligibility_summary=c.get("note"),
+                                source_url=uni.website if uni else None,
+                                data_source="ai_estimated_program_info",
+                                last_verified_at=now,
+                            )
+                        )
+            db.commit()
+
+        return {
+            "course_matches": course_matches,
+            "agents_used": _add_agent(state, "Course Matching Agent"),
+        }
+
+    async def eligibility_agent(state: UniversityState) -> Dict[str, Any]:
+        unis = state.get("universities") or []
+        if not unis:
+            return {"agents_used": _add_agent(state, "Eligibility Agent")}
+
+        profile = state.get("profile") or {}
+        prompt = (
+            f"Student academic profile:\n{json.dumps({k: profile.get(k) for k in ['qualification', 'cgpa', 'cgpa_numeric', 'desired_degree', 'academic_domain', 'language_test', 'entrance_exam']}, indent=2)}\n\n"
+            f"Universities:\n{json.dumps([{'university_id': u['id'], 'name': u['name'], 'country': u['country']} for u in unis], indent=2)}"
+        )
+        res = await llm_service.acomplete_json(ELIGIBILITY_PROMPT, prompt, temperature=0.1)
+        eligibility_results: Dict[int, Dict[str, Any]] = {}
+
+        if res and isinstance(res.get("evaluations"), list):
+            for ev in res["evaluations"]:
+                uid = ev.get("university_id")
+                if uid:
+                    eligibility_results[int(uid)] = ev
+        else:
+            for u in unis:
+                has_score = bool(profile.get("cgpa"))
+                eligibility_results[u["id"]] = {
+                    "university_id": u["id"],
+                    "status": "Potentially eligible" if has_score else "Additional information required",
+                    "summary": "Confirm exact GPA and language test requirements on the official university website.",
+                    "missing_requirements": [] if has_score else ["Academic percentage or CGPA", "Language test score"],
+                    "academic_fit_score": 70,
+                }
+
+        return {
+            "eligibility_results": eligibility_results,
+            "agents_used": _add_agent(state, "Eligibility Agent"),
+        }
+
+    async def scholarship_agent(state: UniversityState) -> Dict[str, Any]:
+        unis = state.get("universities") or []
+        if not unis:
+            recs = (
+                db.query(Recommendation)
+                .filter(Recommendation.student_id == state["student_id"])
+                .order_by(Recommendation.match_score.desc())
+                .limit(5)
+                .all()
+            )
+            unis = [_uni_brief(r.university) for r in recs if r.university]
+            if not unis:
+                all_unis, _, _ = await university_service.ensure_global_seed(db, min_count=10)
+                unis = [_uni_brief(u) for u in all_unis[:5]]
+
+        profile = state.get("profile") or {}
+        prompt = (
+            f"Student profile:\n{json.dumps({k: profile.get(k) for k in ['current_country', 'desired_degree', 'academic_domain', 'cgpa', 'scholarship_required', 'preferred_countries']}, indent=2)}\n\n"
+            f"Universities:\n{json.dumps([{'university_id': u['id'], 'name': u['name'], 'country': u['country'], 'website': u['website']} for u in unis], indent=2)}"
+        )
+        res = await llm_service.acomplete_json(SCHOLARSHIP_PROMPT, prompt, temperature=0.2)
+        scholarship_results: Dict[int, List[Dict[str, Any]]] = {}
+
+        if res and isinstance(res.get("scholarships"), list):
+            now = datetime.now(timezone.utc)
+            for block in res["scholarships"]:
+                uid = block.get("university_id")
+                items = block.get("items") or []
+                if not uid or not isinstance(items, list):
+                    continue
+                scholarship_results[int(uid)] = items
+                uni = db.query(University).filter(University.id == int(uid)).first()
+                for s in items[:2]:
+                    sname = (s.get("name") or "").strip()
+                    if not sname:
+                        continue
+                    exists = (
+                        db.query(Scholarship)
+                        .filter(Scholarship.university_id == int(uid), Scholarship.name == sname)
+                        .first()
+                    )
+                    if not exists:
+                        db.add(
+                            Scholarship(
+                                university_id=int(uid),
+                                name=sname,
+                                country=uni.country if uni else None,
+                                amount=s.get("amount"),
+                                scholarship_type=s.get("scholarship_type"),
+                                eligibility=s.get("eligibility"),
+                                deadline=s.get("deadline"),
+                                official_url=s.get("official_url") or (uni.website if uni else None),
+                                is_verified=0,
+                                data_source="ai_curated_reference",
+                                last_verified_at=now,
+                            )
+                        )
+            db.commit()
+
+        reply = state.get("assistant_reply") or ""
+        if state.get("intent") == "scholarships" and scholarship_results:
+            highlights = []
+            for u in unis[:4]:
+                for s in scholarship_results.get(u["id"], [])[:1]:
+                    highlights.append(f"**{s.get('name')}** ({u['name']}): {s.get('amount', 'See portal')}")
+            if highlights:
+                reply = (
+                    "Here are relevant scholarship options to explore (verify exact deadlines on official portals):\n"
+                    + "\n".join(f"• {h}" for h in highlights)
+                )
+
+        return {
+            "universities": unis,
+            "scholarship_results": scholarship_results,
+            "assistant_reply": reply,
+            "agents_used": _add_agent(state, "Scholarship Agent"),
+        }
+
+    async def budget_analysis_agent(state: UniversityState) -> Dict[str, Any]:
+        unis = state.get("universities") or []
+        if not unis:
+            recs = (
+                db.query(Recommendation)
+                .filter(Recommendation.student_id == state["student_id"])
+                .order_by(Recommendation.match_score.desc())
+                .limit(5)
+                .all()
+            )
+            unis = [_uni_brief(r.university) for r in recs if r.university]
+
+        if not unis:
+            return {"agents_used": _add_agent(state, "Budget Analysis Agent")}
+
+        profile = state.get("profile") or {}
+        prompt = (
+            f"Student budget:\n{json.dumps({k: profile.get(k) for k in ['budget', 'max_tuition_budget', 'budget_currency', 'desired_degree', 'preferred_countries']}, indent=2)}\n\n"
+            f"Universities:\n{json.dumps([{'university_id': u['id'], 'name': u['name'], 'country': u['country'], 'city': u.get('city')} for u in unis], indent=2)}"
+        )
+        res = await llm_service.acomplete_json(BUDGET_ANALYSIS_PROMPT, prompt, temperature=0.1)
+        budget_results: Dict[int, Dict[str, Any]] = {}
+
+        if res and isinstance(res.get("analyses"), list):
+            for entry in res["analyses"]:
+                uid = entry.get("university_id")
+                if uid:
+                    budget_results[int(uid)] = entry
+
+        reply = state.get("assistant_reply") or ""
+        if state.get("intent") == "budget" and budget_results:
+            lines = []
+            for u in unis[:4]:
+                b = budget_results.get(u["id"])
+                if b:
+                    lines.append(
+                        f"**{u['name']}** ({u['country']}): Est. total {b.get('estimated_total_cost', 'Varies')}/yr — {b.get('budget_fit', 'Estimate')}"
+                    )
+            if lines:
+                reply = (
+                    "Here is an estimated annual cost breakdown (all figures are estimates — verify exact fees on each official website):\n"
+                    + "\n".join(f"• {l}" for l in lines)
+                )
+
+        return {
+            "universities": unis,
+            "budget_results": budget_results,
+            "assistant_reply": reply,
+            "agents_used": _add_agent(state, "Budget Analysis Agent"),
+        }
+
+    async def location_agent(state: UniversityState) -> Dict[str, Any]:
+        unis = state.get("universities") or []
+        if not unis:
+            recs = (
+                db.query(Recommendation)
+                .filter(Recommendation.student_id == state["student_id"])
+                .order_by(Recommendation.match_score.desc())
+                .limit(5)
+                .all()
+            )
+            unis = [_uni_brief(r.university) for r in recs if r.university]
+
+        if not unis:
+            return {"agents_used": _add_agent(state, "Location Agent")}
+
+        location_results: Dict[int, Dict[str, Any]] = {}
+        to_lookup = [u for u in unis if u.get("latitude") is None or u.get("longitude") is None]
+        if to_lookup:
+            lookups = await asyncio.gather(
+                *[maps_service.get_university_location(u["name"], u.get("country")) for u in to_lookup],
+                return_exceptions=True,
+            )
+            for u, loc in zip(to_lookup, lookups):
+                if isinstance(loc, Exception) or not isinstance(loc, dict):
+                    continue
+                location_results[u["id"]] = loc
+                if loc.get("latitude") is not None and loc.get("longitude") is not None:
+                    db_uni = db.query(University).filter(University.id == u["id"]).first()
+                    if db_uni:
+                        db_uni.latitude = loc["latitude"]
+                        db_uni.longitude = loc["longitude"]
+                        db_uni.address = loc.get("address") or db_uni.address
+                        db_uni.place_id = loc.get("place_id") or db_uni.place_id
+                        db_uni.google_maps_url = loc.get("google_maps_url") or db_uni.google_maps_url
+                    u["latitude"] = loc["latitude"]
+                    u["longitude"] = loc["longitude"]
+                    u["address"] = loc.get("address")
+                    u["google_maps_url"] = loc.get("google_maps_url")
+            db.commit()
+
+        for u in unis:
+            if u["id"] not in location_results and u.get("latitude") is not None:
+                location_results[u["id"]] = {
+                    "latitude": u["latitude"],
+                    "longitude": u["longitude"],
+                    "address": u.get("address"),
+                    "google_maps_url": u.get("google_maps_url"),
+                }
+
+        reply = state.get("assistant_reply") or ""
+        if state.get("intent") == "locations":
+            located = [u for u in unis if u.get("latitude") is not None]
+            if located:
+                lines = [
+                    f"**{u['name']}**: {u.get('address') or u['country']} ({u['latitude']:.4f}, {u['longitude']:.4f})"
+                    for u in located[:5]
+                ]
+                reply = (
+                    "I've mapped your shortlisted universities with verified coordinates. Open the **Interactive Map** tab to explore pins:\n"
+                    + "\n".join(f"• {l}" for l in lines)
+                )
+            else:
+                reply = "I couldn't verify coordinates right now. Configure `SERPAPI_API_KEY` in `backend/.env` for Google Maps lookups."
+
+        return {
+            "universities": unis,
+            "location_results": location_results,
+            "assistant_reply": reply,
+            "agents_used": _add_agent(state, "Location Agent"),
+        }
+
+    async def recommendation_agent(state: UniversityState) -> Dict[str, Any]:
+        unis = state.get("universities") or []
+        if not unis:
+            return {
+                "recommendations": [],
+                "agents_used": _add_agent(state, "Recommendation Agent"),
+            }
+
+        profile = state.get("profile") or {}
+        course_matches = state.get("course_matches") or {}
+        eligibility_results = state.get("eligibility_results") or {}
+        scholarship_results = state.get("scholarship_results") or {}
+        budget_results = state.get("budget_results") or {}
+
+        bundle = []
+        for u in unis:
+            uid = u["id"]
+            bundle.append(
+                {
+                    "university_id": uid,
+                    "name": u["name"],
+                    "country": u["country"],
+                    "courses": course_matches.get(uid, []),
+                    "eligibility": eligibility_results.get(uid, {}),
+                    "scholarships": scholarship_results.get(uid, []),
+                    "budget": budget_results.get(uid, {}),
+                }
+            )
+
+        prompt = (
+            f"Student profile:\n{json.dumps(profile, indent=2)}\n\n"
+            f"Agent outputs per university:\n{json.dumps(bundle, indent=2)}"
+        )
+        res = await llm_service.acomplete_json(RECOMMENDATION_PROMPT, prompt, temperature=0.2)
+
+        ranked_raw: List[Dict[str, Any]] = []
+        counselor_summary = ""
+        if res and isinstance(res.get("recommendations"), list):
+            ranked_raw = res["recommendations"]
+            counselor_summary = (res.get("counselor_summary") or "").strip()
+
+        valid_ids = {u["id"] for u in unis}
+        uni_map = {u["id"]: u for u in unis}
+
+        if not ranked_raw:
+            pref_c = [c.lower() for c in (profile.get("preferred_countries") or [])]
+            for i, u in enumerate(unis):
+                score = 82 - i * 4
+                if any(u["country"].lower() in c or c in u["country"].lower() for c in pref_c):
+                    score += 6
+                ranked_raw.append(
+                    {
+                        "university_id": u["id"],
+                        "match_score": min(95, max(50, score)),
+                        "tier": "reach" if i == 0 else ("match" if i < 4 else "safer"),
+                        "recommendation_reason": f"Real institution in {u['country']} discovered via {u['data_source']}.",
+                        "strengths": [f"Located in {u['country']}", "Verified official website available"],
+                        "limitations": ["Confirm exact program eligibility and fees on the official website."],
+                    }
+                )
+
+        db.query(Recommendation).filter(
+            Recommendation.student_id == state["student_id"],
+            Recommendation.chat_id == state["chat_id"],
+        ).delete()
+        db.commit()
+
+        saved_recs: List[Dict[str, Any]] = []
+        for item in sorted(ranked_raw, key=lambda x: float(x.get("match_score") or 0), reverse=True):
+            uid = item.get("university_id")
+            if uid is None or int(uid) not in valid_ids:
+                continue
+            uid = int(uid)
+            elig = eligibility_results.get(uid) or {}
+            budg = budget_results.get(uid) or {}
+            rec = Recommendation(
+                student_id=state["student_id"],
+                chat_id=state["chat_id"],
+                university_id=uid,
+                match_score=float(item.get("match_score") or 70.0),
+                tier=item.get("tier") or "match",
+                eligibility_status=elig.get("status") or "Additional information required",
+                recommendation_reason=item.get("recommendation_reason") or "",
+                strengths=item.get("strengths") or [],
+                limitations=item.get("limitations") or [],
+                matched_courses=course_matches.get(uid) or [],
+                estimated_annual_tuition=budg.get("estimated_annual_tuition"),
+                estimated_living_cost=budg.get("estimated_living_cost"),
+                estimated_total_cost=budg.get("estimated_total_cost"),
+                is_cost_estimated=1,
+                budget_fit=budg.get("budget_fit") or "Estimate",
+                scholarship_highlights=scholarship_results.get(uid) or [],
+            )
+            db.add(rec)
+            db.flush()
+            saved_recs.append(
+                {
+                    "id": rec.id,
+                    "university_id": uid,
+                    "university": uni_map[uid],
+                    "match_score": rec.match_score,
+                    "tier": rec.tier,
+                    "eligibility_status": rec.eligibility_status,
+                    "recommendation_reason": rec.recommendation_reason,
+                    "strengths": rec.strengths,
+                    "limitations": rec.limitations,
+                    "matched_courses": rec.matched_courses,
+                    "estimated_annual_tuition": rec.estimated_annual_tuition,
+                    "estimated_living_cost": rec.estimated_living_cost,
+                    "estimated_total_cost": rec.estimated_total_cost,
+                    "is_cost_estimated": rec.is_cost_estimated,
+                    "budget_fit": rec.budget_fit,
+                    "scholarship_highlights": rec.scholarship_highlights,
+                }
+            )
+        db.commit()
+
+        reply = _format_final_overview(profile, saved_recs, counselor_summary)
+
+        return {
+            "recommendations": saved_recs,
+            "assistant_reply": reply,
+            "agents_used": _add_agent(state, "Recommendation Agent"),
+        }
+
+    async def application_planner_agent(state: UniversityState) -> Dict[str, Any]:
+        profile = state.get("profile") or {}
+        recs = state.get("recommendations") or []
+        if not recs:
+            db_recs = (
+                db.query(Recommendation)
+                .filter(Recommendation.student_id == state["student_id"])
+                .order_by(Recommendation.match_score.desc())
+                .limit(4)
+                .all()
+            )
+            recs = [
+                {"university": {"name": r.university.name, "country": r.university.country}}
+                for r in db_recs
+                if r.university
+            ]
+
+        prompt = (
+            f"Student profile:\n{json.dumps({k: profile.get(k) for k in ['desired_degree', 'academic_domain', 'intake', 'language_test', 'cgpa']}, indent=2)}\n\n"
+            f"Shortlisted universities:\n{json.dumps([r.get('university', {}).get('name') for r in recs[:5]])}"
+        )
+        res = await llm_service.acomplete_json(APPLICATION_PLANNER_PROMPT, prompt, temperature=0.2)
+        roadmap: List[Dict[str, Any]] = []
+        summary = ""
+        if res and isinstance(res.get("roadmap"), list):
+            roadmap = res["roadmap"]
+            summary = (res.get("summary") or "").strip()
+        else:
+            roadmap = [
+                {
+                    "phase": "Research & Shortlist",
+                    "timeline": "6–9 months before intake",
+                    "tasks": ["Verify exact deadlines and program prerequisites on official university sites."],
+                    "documents": ["Academic transcripts", "Passport"],
+                },
+                {
+                    "phase": "Exams & Materials",
+                    "timeline": "4–6 months before intake",
+                    "tasks": ["Complete IELTS/TOEFL/GRE if required", "Draft Statement of Purpose & request LORs."],
+                    "documents": ["SOP", "Letters of Recommendation", "CV/Resume", "Test Score Reports"],
+                },
+                {
+                    "phase": "Submit & Funding",
+                    "timeline": "2–4 months before intake",
+                    "tasks": ["Submit university and scholarship applications before priority deadlines."],
+                    "documents": ["Financial proof", "Scholarship essays"],
+                },
+            ]
+
+        if roadmap:
+            db.query(Recommendation).filter(
+                Recommendation.student_id == state["student_id"]
+            ).update({"application_roadmap": roadmap})
+            db.commit()
+
+        reply = state.get("assistant_reply") or ""
+        if state.get("intent") == "application_plan":
+            reply = summary or (
+                f"I've built a **{len(roadmap)}-phase application roadmap** tailored to your "
+                f"{profile.get('intake') or 'upcoming'} intake. You can track each university in the **Applications** tab!"
+            )
+
+        return {
+            "application_roadmap": roadmap,
+            "assistant_reply": reply,
+            "agents_used": _add_agent(state, "Application Planner Agent"),
+        }
+
+    return {
+        "conversation_agent": conversation_agent,
+        "university_discovery_agent": university_discovery_agent,
+        "course_matching_agent": course_matching_agent,
+        "eligibility_agent": eligibility_agent,
+        "scholarship_agent": scholarship_agent,
+        "budget_analysis_agent": budget_analysis_agent,
+        "location_agent": location_agent,
+        "recommendation_agent": recommendation_agent,
+        "application_planner_agent": application_planner_agent,
+    }
