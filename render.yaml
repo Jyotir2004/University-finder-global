@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: university-finder-global-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        value: sqlite:///./university_finder.db
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: ELEVENLABS_VOICE_ID
+        value: JBFqnCBsd6RMkjVDRZzb
+      - key: ELEVENLABS_STT_MODEL
+        value: scribe_v1
+      - key: ELEVENLABS_TTS_MODEL
+        value: eleven_multilingual_v2
+      - key: HIPO_API_URL
+        value: http://universities.hipolabs.com/search
+      - key: HTTP_TIMEOUT_SECONDS
+        value: "15"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: API_NINJAS_API_KEY
+        sync: false
+      - key: SERPAPI_API_KEY
+        sync: false
